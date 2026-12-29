@@ -24,7 +24,7 @@
 #include "mpp_env.h"
 #include "mpp_mem.h"
 #include "mpp_lock.h"
-#include "mpp_time.h"
+#include "mpp_thread.h"
 #include "mpp_common.h"
 #include "mpp_buffer.h"
 
@@ -65,10 +65,19 @@ typedef struct FileReader_t {
     pthread_t       thd;
     volatile RK_U32 thd_stop;
 
+    /*
+     * slot_lock covers the slot table: the reader thread fills it and may move
+     * it, while the decoder takes slots from it. Only the first slot_cnt
+     * entries are valid. A slot itself does not change once it is in the table.
+     */
+    MppMutexCond    slot_lock;
+    FileBufSlot     **slots;
     RK_U32          slot_max;
     RK_U32          slot_cnt;
+    RK_U32          read_done;
+
+    /* next slot for reader_read, used by the decoder side only */
     RK_U32          slot_rd_idx;
-    FileBufSlot     **slots;
 } FileReaderImpl;
 
 typedef struct DecBufMgrImpl_t {
@@ -79,28 +88,51 @@ typedef struct DecBufMgrImpl_t {
     MppBuffer       *bufs;
 } DecBufMgrImpl;
 
-#define READ_ONCE(var) (*((volatile typeof(var) *)(&(var))))
-
 static MPP_RET add_new_slot(FileReaderImpl* impl, FileBufSlot *slot)
 {
-    mpp_assert(impl);
+    MPP_RET ret = MPP_OK;
 
-    slot->index = impl->slot_cnt;
-    impl->slots[impl->slot_cnt] = slot;
-    impl->slot_cnt++;
+    mpp_mutex_cond_lock(&impl->slot_lock);
 
     if (impl->slot_cnt >= impl->slot_max) {
-        impl->slots = mpp_realloc(impl->slots, FileBufSlot*, impl->slot_max * 2);
-        if (!impl->slots)
-            return MPP_NOK;
+        RK_U32 slot_max = impl->slot_max * 2;
+        FileBufSlot **slots = mpp_realloc(impl->slots, FileBufSlot*, slot_max);
 
-        impl->slot_max *= 2;
+        if (slots) {
+            impl->slots = slots;
+            impl->slot_max = slot_max;
+        } else {
+            ret = MPP_ERR_MALLOC;
+        }
     }
 
-    mpp_assert(impl->slots);
-    mpp_assert(impl->slot_cnt < impl->slot_max);
+    if (!ret) {
+        slot->index = impl->slot_cnt;
+        impl->slots[impl->slot_cnt++] = slot;
+        mpp_mutex_cond_broadcast(&impl->slot_lock);
+    }
 
-    return MPP_OK;
+    mpp_mutex_cond_unlock(&impl->slot_lock);
+
+    return ret;
+}
+
+/* Wait until the reader thread has read slot @index. NULL: there is no such slot. */
+static FileBufSlot *wait_slot(FileReaderImpl *impl, RK_U32 index)
+{
+    FileBufSlot *slot = NULL;
+
+    mpp_mutex_cond_lock(&impl->slot_lock);
+
+    while (index >= impl->slot_cnt && !impl->read_done)
+        mpp_mutex_cond_wait(&impl->slot_lock);
+
+    if (index < impl->slot_cnt)
+        slot = impl->slots[index];
+
+    mpp_mutex_cond_unlock(&impl->slot_lock);
+
+    return slot;
 }
 
 static FileBufSlot *read_ivf_file(FileReader data)
@@ -254,30 +286,18 @@ size_t reader_size(FileReader reader)
 MPP_RET reader_read(FileReader reader, FileBufSlot **buf)
 {
     FileReaderImpl *impl = (FileReaderImpl*)reader;
-    FileBufSlot *slot = NULL;
+    MPP_RET ret;
 
-    if (NULL == impl || NULL == impl->slots) {
+    if (NULL == impl) {
         mpp_log_f("invalid reader %p\n", reader);
         return MPP_NOK;
     }
 
-    if (impl->slot_rd_idx >= impl->slot_max) {
-        mpp_log_f("invalid read index % max %d\n", impl->slot_rd_idx, impl->slot_max);
-        return MPP_NOK;
-    }
+    ret = reader_index_read(reader, impl->slot_rd_idx, buf);
+    if (!ret)
+        impl->slot_rd_idx++;
 
-    do {
-        slot = impl->slots[impl->slot_rd_idx];
-        if (slot == NULL || (impl->slot_rd_idx > impl->slot_cnt))
-            msleep(1);
-    } while (slot == NULL);
-
-    mpp_assert(slot);
-
-    *buf  = slot;
-    impl->slot_rd_idx++;
-
-    return MPP_OK;
+    return ret;
 }
 
 MPP_RET reader_index_read(FileReader reader, RK_S32 index, FileBufSlot **buf)
@@ -285,23 +305,16 @@ MPP_RET reader_index_read(FileReader reader, RK_S32 index, FileBufSlot **buf)
     FileReaderImpl *impl = (FileReaderImpl*)reader;
     FileBufSlot *slot = NULL;
 
-    if (NULL == impl || NULL == impl->slots) {
+    if (NULL == impl) {
         mpp_log_f("invalid reader %p\n", reader);
         return MPP_NOK;
     }
 
-    if (index >= (RK_S32)impl->slot_max) {
-        mpp_log_f("invalid read index % max %d\n", index, impl->slot_max);
+    slot = wait_slot(impl, index);
+    if (NULL == slot) {
+        mpp_log_f("invalid read index %d\n", index);
         return MPP_NOK;
     }
-
-    do {
-        slot = impl->slots[index];
-        if (slot == NULL)
-            msleep(1);
-    } while (slot == NULL);
-
-    mpp_assert(slot);
 
     *buf  = slot;
 
@@ -337,6 +350,8 @@ void reader_init(FileReader* reader, char* file_in, MppCodingType type)
     check_file_type(impl, file_in, type);
 
     impl->slots = mpp_calloc(FileBufSlot*, impl->slot_max);
+    mpp_assert(impl->slots);
+    mpp_mutex_cond_init(&impl->slot_lock);
 
     reader_start(impl);
 
@@ -373,6 +388,7 @@ void reader_deinit(FileReader reader)
         impl->group = NULL;
     }
 
+    mpp_mutex_cond_destroy(&impl->slot_lock);
     MPP_FREE(impl->slots);
     MPP_FREE(impl);
 }
@@ -388,9 +404,18 @@ static void* reader_worker(void *param)
         if (NULL == slot)
             break;
 
-        add_new_slot(impl, slot);
+        if (add_new_slot(impl, slot)) {
+            mpp_err_f("no memory for slot %d\n", impl->slot_cnt);
+            MPP_FREE(slot);
+            break;
+        }
         eos = slot->eos;
     }
+
+    mpp_mutex_cond_lock(&impl->slot_lock);
+    impl->read_done = 1;
+    mpp_mutex_cond_broadcast(&impl->slot_lock);
+    mpp_mutex_cond_unlock(&impl->slot_lock);
 
     return NULL;
 }
@@ -400,6 +425,7 @@ void reader_start(FileReader reader)
     FileReaderImpl *impl = (FileReaderImpl*)reader;
 
     impl->thd_stop = 0;
+    impl->read_done = 0;
     pthread_create(&impl->thd, NULL, reader_worker, impl);
 }
 
